@@ -188,7 +188,7 @@ jobs:
         uses: actions/checkout@v6
         with:
           path: 'veracode-helper'
-          fetch-depth: 1
+          fetch-depth: 0
           sparse-checkout-cone-mode: false
           # veracode.yml is included so the severity gate can read
           # break_build_severity_threshold directly from it at scan time.
@@ -266,7 +266,7 @@ jobs:
           else
             ENFORCE=false
             THRESHOLD="medium"
-            WARN_ONLY=(--warn-only)
+            WARN_ONLY=(--report-only)
             echo "No break_build_severity_threshold set: platform policy decides the build, severity gate reports only."
           fi
 
@@ -292,7 +292,7 @@ jobs:
           echo "Gating SCA results in '$RESULTS' at threshold '$THRESHOLD'."
           python3 veracode-helper/helper/cli/veracode_severity_gate.py \
             --mode sca --input "$RESULTS" --threshold "$THRESHOLD" \
-            --pr-comment sca "${WARN_ONLY[@]}"
+            --pr-comment sca ${WARN_ONLY[@]+"${WARN_ONLY[@]}"}
 
       - name: Veracode SCA severity gate - Windows
         if: ${{ always() && contains(runner.os, 'Windows') }}
@@ -331,7 +331,7 @@ jobs:
             Write-Host "Resolved SCA severity threshold: $threshold (enforced)"
           } else {
             $threshold = "medium"
-            $gateArgs = @("--warn-only")
+            $gateArgs = @("--report-only")
             Write-Host "No break_build_severity_threshold set: platform policy decides the build, severity gate reports only."
           }
 
@@ -343,6 +343,14 @@ jobs:
               exit 2
             }
             Write-Host "::warning::No SCA results file found; the scan may not have run."
+            exit 0
+          }
+          if (-not (Get-Command python -ErrorAction SilentlyContinue)) {
+            if ($enforce) {
+              Write-Host "::error::python not found on the runner; cannot gate. Failing closed."
+              exit 2
+            }
+            Write-Host "::warning::python not found on the runner; severity report skipped."
             exit 0
           }
           Write-Host "Gating SCA results in '$results' at threshold '$threshold'."

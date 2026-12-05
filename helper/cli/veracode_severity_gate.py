@@ -16,7 +16,8 @@ in [0, 10]. A number does an exact CVSS comparison where a finding carries a
 score, and a band comparison otherwise.
 
 Exit codes:
-  0  evaluated successfully, no finding at or above the threshold, or --warn-only
+  0  evaluated successfully, no finding at or above the threshold, or
+     --warn-only / --report-only
      (report only: findings and evaluation errors become warnings)
   1  one or more findings at or above the threshold
   2  the gate could not evaluate (missing/empty/invalid input, invalid
@@ -904,14 +905,22 @@ def _counts_table(findings: Sequence["Finding"]) -> Tuple[List[str], Dict[str, i
 
 
 def build_report(findings: Sequence[Finding], threshold: Threshold,
-                 mode: str, note: Optional[str] = None) -> Tuple[str, int]:
+                 mode: str, note: Optional[str] = None,
+                 report_only: bool = False) -> Tuple[str, int]:
     gating = sorted((f for f in findings if threshold.gates(f)),
                     key=lambda x: -x.effective_rank)
     label = SCAN_LABEL.get(mode, mode.upper())
-    verdict = "FAILED" if gating else "PASSED"
+    if report_only:
+        title = f"## Veracode {label} severity report"
+        scope = (f"No severity threshold set; the platform policy decides the build. "
+                 f"Listing findings at **{threshold.raw}** or higher")
+    else:
+        verdict = "FAILED" if gating else "PASSED"
+        title = f"## Veracode {label} severity gate \u2014 {verdict}"
+        scope = f"Threshold **{threshold.raw}** (fail at this level or higher)"
 
-    lines = [f"## Veracode {label} severity gate \u2014 {verdict}", "",
-             f"Threshold **{threshold.raw}** (fail at this level or higher) \u00b7 "
+    lines = [title, "",
+             f"{scope} \u00b7 "
              f"{len(findings)} finding(s) \u00b7 {len(gating)} at or above threshold",
              ""]
     if note:
@@ -967,15 +976,22 @@ def build_comment_section(sid: str, findings: Sequence[Finding],
                           run_url: Optional[str],
                           report_url: Optional[str] = None,
                           note: Optional[str] = None,
-                          advisories: Optional[Sequence[Dict[str, str]]] = None) -> str:
+                          advisories: Optional[Sequence[Dict[str, str]]] = None,
+                          report_only: bool = False) -> str:
     label = SCAN_LABEL.get(sid, sid)
-    badge = "\u2705 Passed" if gated == 0 else "\u274c Failed"
+    if report_only:
+        verdict_line = (f"> \u2139\ufe0f **Report only**: no severity threshold set, the "
+                        f"platform policy decides the build. Listing findings at "
+                        f"`{threshold.raw}` or higher.  ")
+    else:
+        badge = "\u2705 Passed" if gated == 0 else "\u274c Failed"
+        verdict_line = f"> **{badge}** against threshold `{threshold.raw}`  "
     counts_rows, _ = _counts_table(findings)
 
     head = [
         f"## Veracode \u2014 {label}",
         "",
-        f"> **{badge}** against threshold `{threshold.raw}`  ",
+        verdict_line,
         f"> {len(findings)} finding(s) total \u00b7 **{gated}** at or above threshold",
         "",
     ]
@@ -1218,13 +1234,14 @@ def run(args: argparse.Namespace) -> int:
                         "GitHub's character limit. See the full report on the "
                         "Veracode platform for the complete list.")
 
-    report, gated = build_report(findings, threshold, args.mode, note)
+    report, gated = build_report(findings, threshold, args.mode, note, args.report_only)
     emit(report)
 
     if args.pr_comment:
         section = build_comment_section(
             args.pr_comment, findings, threshold, gated,
-            os.environ.get("RUN_URL"), extract_report_url(raw), note, advisories)
+            os.environ.get("RUN_URL"), extract_report_url(raw), note, advisories,
+            args.report_only)
         upsert_pr_comment(args.pr_comment, section)
 
     if gated and not args.warn_only:
@@ -1244,6 +1261,9 @@ def build_parser() -> argparse.ArgumentParser:
                     help="SCA text mode: also gate on Outdated Library issues")
     ap.add_argument("--warn-only", action="store_true",
                     help="Report but never fail the build")
+    ap.add_argument("--report-only", action="store_true",
+                    help="--warn-only, worded as a report with no pass/fail verdict "
+                         "(no threshold configured)")
     ap.add_argument("--allow-missing", action="store_true",
                     help="Treat a missing input file as a pass instead of failing closed")
     ap.add_argument("--pr-comment", choices=["pipeline", "sca", "iac"], default=None,
@@ -1255,6 +1275,7 @@ def build_parser() -> argparse.ArgumentParser:
 
 def main(argv: Optional[Sequence[str]] = None) -> int:
     args = build_parser().parse_args(argv)
+    args.warn_only = args.warn_only or args.report_only
     try:
         return run(args)
     except GateError as exc:

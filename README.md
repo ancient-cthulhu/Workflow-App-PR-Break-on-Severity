@@ -14,8 +14,8 @@ Each scan breaks the build on its Veracode platform policy when `break_build_pol
 
 |Scan        |What breaks the build                                                                                               |
 |------------|--------------------------------------------------------------------------------------------------------------------|
-|SAST        |The pipeline scan against `policy_name`, as in the stock integration.                                               |
-|IaC/Secrets |The `policy_name` policy. The action downloads it (`veracode policy get`) and scans with its IaC rules.             |
+|SAST        |The application profile's policy, or `policy` under `veracode_static_scan` when the profile has none.              |
+|IaC/Secrets |`policy` under `veracode_iac_secrets_scan`. The action downloads it (`veracode policy get`) and scans with it.      |
 |SCA (agent) |The SCA workspace policy. The agent breaks only on rules whose **Build Action (Agent Only)** is **Error**.           |
 
 After each scan a gate step parses the results and:
@@ -24,7 +24,7 @@ After each scan a gate step parses the results and:
 1. updates its section of one PR comment shared by all three scans,
 1. breaks the build only if `break_build_severity_threshold` is set and a finding is at or above it.
 
-With no threshold set, the gate reports and never fails the job. SAST always runs report-only.
+With no threshold set, the SCA and IaC gates label their output **Report only** and never fail the job. The SAST gate always runs with `--warn-only`: it marks its section Passed or Failed against its threshold but never fails the job.
 
 The SCA gate reads the agent report the action already produces (`scaResults.txt`, or `scaResults.json` if you enable issues). The IaC gate runs its own scan with the bundled Veracode CLI to a JSON file outside the repo.
 
@@ -34,15 +34,28 @@ The SCA gate reads the agent report the action already produces (`scaResults.txt
 
 To make SCA break on the platform:
 
-1. In the Veracode Platform, open **Policies** and create or copy a custom policy.
-1. On its SCA rules (for example **Vulnerability Severity (Agent Only)** or **Component Licenses**), set **Build Action** to **Error**.
-1. Assign the policy to the agent workspace: **Scans & Analysis > Software Composition Analysis > Agent-Based Scan > (workspace) > Policy Assignment**.
+1. In the Veracode Platform, open **Policies > Policies** and create a custom policy, or copy a built-in one (built-in policies can't be edited).
+1. On its SCA rules (for example **Vulnerability Severity (Agent Only)**, **Component Licenses** or **Component Versions (Agent Only)**), set **Build Action** to **Error**.
+1. Assign the policy to the agent workspace: **Scans & Analysis > Software Composition Analysis > Agent-Based Scan > (workspace) > Policy Assignment**. To cover every workspace, set it in **Policies > Policy Settings** and select **Update Existing Workspaces on Save**.
 
-The workspace is the one your `VERACODE_AGENT_TOKEN` belongs to. A `break_build_severity_threshold` in the `veracode_sca_scan` section gives you a severity break without changing the policy.
+The workspace is the one that holds the agent your `VERACODE_AGENT_TOKEN` belongs to. Linking the workspace's projects to an application profile shows policy violations on the platform, but the build break still comes only from the Build Action. A `break_build_severity_threshold` in the `veracode_sca_scan` section gives you a severity break without changing the policy.
 
 ### IaC policy
 
-The IaC action evaluates the `policy_name` policy only if that policy has IaC/container rules. Without them the action logs `No matching IaC rules available in policy ...` and scans without a policy, so there is no policy to break on. Add IaC rules to the policy, or set `break_build_severity_threshold` in the `veracode_iac_secrets_scan` section.
+Since Workflow Integration v2.1.7 the IaC/Secrets scan takes its policy from `policy` in the `veracode_iac_secrets_scan` section of `veracode.yml`. There is no default, so add one:
+
+```yaml
+veracode_iac_secrets_scan:
+  # ...existing keys...
+  policy: "My IaC Policy"
+```
+
+- Use a custom policy with only Container/IaC rules. The CLI can't download a policy that also has SCA rules, so `Veracode Recommended Medium + SCA` won't work here.
+- The name can't contain `/`, `\` or `+`.
+- If the policy can't be used, the action logs `No matching IaC rules available in policy ...` and scans without it. It then only breaks if the CLI output contains its legacy `Policy Passed = false` line.
+- A name that doesn't exist fails the **Verify Veracode policy name** step.
+
+Without a policy, set `break_build_severity_threshold` in the same section to break on severity instead.
 
 -----
 
@@ -151,14 +164,14 @@ With no threshold set, the same problems become `::warning::` and the step passe
 
 ## Gate Output
 
-The gate result is surfaced in the job log, the GitHub job summary and the consolidated PR comment.
+The gate result is surfaced in the job log, the GitHub job summary and the PR comment.
 
 On every run the gate writes a count table and, when findings meet the threshold, a detail table:
 
 ```
-## Veracode SCA severity gate
+## Veracode SCA severity gate — FAILED
 
-Threshold: medium (fail at this level or higher)
+Threshold **medium** (fail at this level or higher) · 7 finding(s) · 7 at or above threshold
 
 | Severity | Count |
 |---|---|
@@ -175,17 +188,17 @@ Threshold: medium (fail at this level or higher)
 ...
 ```
 
-With a threshold set, it then emits `::error::Veracode SCA gate failed: 7 finding(s) at or above 'medium'.` and exits 1. Without one it exits 0.
+With a threshold set, it then emits `::error::Veracode SCA gate failed: 7 finding(s) at or above 'medium'.` and exits 1. Without one the heading reads `Veracode SCA severity report`, there is no PASSED/FAILED verdict, and it exits 0.
 
 -----
 
-## Consolidated PR Comment
+## PR Comments
 
-A single sticky comment per pull request summarizes all three scans. Each scan owns one delimited section (pipeline, SCA, IaC) and updates only its own section, so the three scans build one combined summary even though they run as separate workflows. Each section shows a severity count table and a Passed or Failed verdict against the threshold. The comment is identified by a hidden marker (`<!-- veracode-scan-summary -->`); the first scan to finish creates it with all three sections stubbed, and later scans fill theirs in.
+Each scan keeps its own sticky comment on the pull request (pipeline, SCA, IaC), identified by a hidden marker (`<!-- veracode-scan-summary:<scan> -->`). A scan only creates or updates its own comment, so the three workflows never overwrite each other. Each comment shows a severity count table and either a Passed/Failed verdict against the threshold or, with no threshold set, **Report only**.
 
-The comment is posted to the scanned repo's PR using `client_payload.token` and `client_payload.pr_number`, both provided by the dispatch. To enable it, the gate step passes `--pr-comment <section>` and sets `GH_TOKEN`, `SCAN_REPO`, `PR_NUMBER`, and optional `RUN_URL` in its environment (already wired in all three workflows). Posting is best-effort: if the token lacks pull-request write, or the run is not a PR, the gate prints a warning and the verdict is unaffected.
+The comment is posted to the scanned repo's PR using `client_payload.token` and `client_payload.pr_number` from the dispatch; without a PR number the gate looks the PR up from the commit. The Linux gate steps pass `--pr-comment <scan>` and set `GH_TOKEN`, `SCAN_REPO`, `PR_NUMBER`, `HEAD_SHA` and `RUN_URL`. The Windows SCA gate doesn't post a comment. Posting is best-effort: if the token lacks pull-request write, or the run is not a PR, the gate prints a warning and the verdict is unaffected.
 
-Because the three scans run concurrently, two can update the comment at nearly the same moment. The updater re-fetches and retries with small random backoff to absorb this, which covers almost all cases. The SCA and IaC gates break the build only when a threshold is set; the pipeline gate always posts with `--warn-only`, leaving the build to the policy. Remove `--warn-only` in the pipeline workflow to also break SAST on severity.
+The SCA and IaC gates break the build only when a threshold is set; the pipeline gate always posts with `--warn-only`, leaving the build to the policy. Remove `--warn-only` in the pipeline workflow to also break SAST on severity.
 
 -----
 
@@ -200,13 +213,14 @@ Because the three scans run concurrently, two can update the comment at nearly t
 |`--threshold`       |No      |`critical|high|medium|low|info` or a CVSS number in [0, 10]. Default `medium`|
 |`--include-outdated`|No      |SCA only. Also gate `Outdated Library` issues                      |
 |`--warn-only`       |No      |Report but never fail the build; evaluation errors become warnings |
+|`--report-only`     |No      |`--warn-only`, labelled **Report only** instead of Passed/Failed   |
 |`--allow-missing`   |No      |Treat a missing input file as a pass instead of failing closed     |
 
 |Exit code|Meaning                                                                  |
 |---------|-------------------------------------------------------------------------|
-|`0`      |Evaluated successfully, no finding at or above the threshold, or `--warn-only`|
+|`0`      |Evaluated successfully, no finding at or above the threshold, or `--warn-only` / `--report-only`|
 |`1`      |One or more findings at or above the threshold                           |
-|`2`      |Could not evaluate (missing/empty/invalid input or invalid threshold). Fails closed unless `--warn-only`.|
+|`2`      |Could not evaluate (missing/empty/invalid input or invalid threshold). Fails closed unless `--warn-only` or `--report-only`.|
 
 Input auto-detection: in `sca` mode a file starting with `{` or `[` is parsed as JSON, otherwise as the agent text report.
 
@@ -229,9 +243,9 @@ CVSS scores map to bands using the standard Veracode banding:
 ## Security Notes
 
 - No new secrets are introduced. The IaC CLI scan reuses the existing `VERACODE_API_ID` and `VERACODE_API_KEY` via HMAC environment variables.
-- The gate script has no network calls, no `subprocess`/shell usage, and no third-party dependencies. The threshold is passed as a single quoted argument and validated, so a hostile `veracode.yml` value cannot execute.
+- The gate script has no `subprocess`/shell usage and no third-party dependencies. Its only network calls go to the GitHub API with `GH_TOKEN`: the PR comment, and file-path lookups for source links. The threshold is passed as a single quoted argument and validated, so a hostile `veracode.yml` value cannot execute.
 - Finding text is sanitized (newlines and tabs collapsed, leading `::` neutralized, pipes escaped) before it reaches the Markdown summary or the log.
-- Scan artifacts (`scaResults.*`, results JSON) are git-ignored and the temp staging directory is removed on step exit.
+- The IaC gate writes its results JSON to a temp directory under `RUNNER_TEMP`, which is removed on step exit.
 
 -----
 
