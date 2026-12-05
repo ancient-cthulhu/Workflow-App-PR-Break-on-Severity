@@ -11,7 +11,7 @@ This is an overlay on top of the Veracode GitHub Workflow Integration repo. The 
 The native scans gate on platform policy, not on finding severity:
 
 - **Agent-based SCA** honors `breakBuildOnPolicyFindings`, which acts on the SCA workspace policy, not on finding severity.
-- **IaC/Secrets** has no policy connection to application profiles.
+- **IaC/Secrets** gates on the platform policy passed as `policy_name`, not on finding severity.
 
 This overlay adds a configurable severity threshold on top. Each workflow runs a gate step after the scan:
 
@@ -44,6 +44,7 @@ Copy these into your Veracode integration repo at the same paths.
 - The repo already holds the bundled Veracode CLI tarball under `helper/cli/` (shipped with the integration, named `veracode-cli_<version>_linux_x86.tar.gz`). The IaC gate resolves it by glob and runs it, so a version bump does not break the workflow.
 - Existing repo secrets are in place and unchanged: `VERACODE_API_ID`, `VERACODE_API_KEY` (used by the IaC CLI scan), and `VERACODE_AGENT_TOKEN` (used by the SCA action).
 - Runners are Linux for the IaC gate, because the bundled CLI is `linux_x86`. On a non-Linux runner the IaC gate fails closed with a clear message rather than passing ungated. The SCA gate has a Linux path and a PowerShell path.
+- Python 3.8+ on the runner. On Linux the SCA job runs inside `build_packager_image` when one is set, so that image needs `python3`; without it the SCA gate fails closed.
 
 No new secrets and no new GitHub Actions variables are required.
 
