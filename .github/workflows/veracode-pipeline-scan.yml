@@ -86,6 +86,7 @@ jobs:
     runs-on: ${{ fromJson(inputs.default_runs_on) }}
     needs: prepare_pipeline_scan
     strategy:
+      fail-fast: false
       matrix:
         file: ${{fromJson(needs.prepare_pipeline_scan.outputs.matrix_files)}}
 
@@ -110,13 +111,14 @@ jobs:
       - name: Veracode Pipeline-Scan
         if: always()
         id: pipeline-scan
-        uses: veracode/Veracode-pipeline-scan-action@v1.0.22
+        uses: veracode/Veracode-pipeline-scan-action@v1.0.25
         with:
           vid: ${{ secrets.VERACODE_API_ID }}
           vkey: ${{ secrets.VERACODE_API_KEY }}
           veracode_policy_name: ${{ inputs.policy_name }}
           file: ./veracode_artifact_directory/${{ matrix.file }}
           fail_build: ${{ inputs.break_build_policy_findings }}
+          fail_build_error: ${{ inputs.break_build_on_error }}
           summary_output: true
           summary_output_file: ${{ strategy.job-index }}-results.txt
           json_output: true
@@ -129,7 +131,7 @@ jobs:
       - name: Veracode Pipeline Results
         if: always()
         id: prepare-results
-        uses: veracode/github-actions-integration-helper@v0.1.10
+        uses: veracode/github-actions-integration-helper@v0.1.12
         with:
           action: 'preparePipelineResults'
           token: ${{ inputs.token }}
@@ -285,7 +287,7 @@ jobs:
                 success_count=$((success_count + 1))
                 echo '{"status": "completed", "conclusion": "success"}' > payload.txt
               elif [ "$status" = "failure" ]; then
-                if [ "$BREAK_BUILD_ON_ERROR" = "false" && "$BREAK_BUILD_ON_POLICY" = "false" ]; then
+                if [[ "$BREAK_BUILD_ON_ERROR" = "false" && "$BREAK_BUILD_ON_POLICY" = "false" ]]; then
                   echo '{"status": "completed", "conclusion": "success"}' > payload.txt
                 else
                   echo '{"status": "completed", "conclusion": "failure"}' > payload.txt
