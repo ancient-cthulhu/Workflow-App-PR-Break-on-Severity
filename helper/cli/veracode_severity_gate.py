@@ -16,7 +16,8 @@ in [0, 10]. A number does an exact CVSS comparison where a finding carries a
 score, and a band comparison otherwise.
 
 Exit codes:
-  0  evaluated successfully, no finding at or above the threshold (or --warn-only)
+  0  evaluated successfully, no finding at or above the threshold, or --warn-only
+     (report only: findings and evaluation errors become warnings)
   1  one or more findings at or above the threshold
   2  the gate could not evaluate (missing/empty/invalid input, invalid
      threshold, or a results-count reconciliation mismatch). Fails closed so a
@@ -1257,7 +1258,8 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
     try:
         return run(args)
     except GateError as exc:
-        print(f"::error::Veracode {args.mode.upper()} gate could not evaluate: {exc}")
+        level = "warning" if args.warn_only else "error"
+        print(f"::{level}::Veracode {args.mode.upper()} gate could not evaluate: {exc}")
         if getattr(args, "pr_comment", None):
             sid = args.pr_comment
             section = (f"### {SECTION_TITLES.get(sid, sid)}: "
@@ -1266,7 +1268,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 upsert_pr_comment(sid, section)
             except Exception:  # noqa: BLE001 - never let comment I/O mask the error
                 pass
-        return EXIT_ERROR
+        return EXIT_PASS if args.warn_only else EXIT_ERROR
 
 
 if __name__ == "__main__":

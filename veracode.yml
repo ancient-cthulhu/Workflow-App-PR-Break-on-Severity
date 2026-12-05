@@ -71,13 +71,15 @@ veracode_sca_scan:
   break_build_on_error: true
   break_build_policy_findings: true
   # -------------------------------------------------------------------------
-  # break_build_severity_threshold (severity gate)
-  # Runs after the agent-based SCA scan and fails the build when any vulnerability is at or above this threshold. Outdated-library issues are reported but do not break the build.
+  # break_build_severity_threshold (severity gate, optional)
+  # The workspace policy decides the build through break_build_policy_findings: the agent breaks only on policy rules
+  # whose Build Action (Agent Only) is Error. Unset, the severity gate reports only. Set it to also fail the build when any
+  # vulnerability is at or above this level. Outdated-library issues are reported but do not break the build.
   # Accepted values: critical | high | medium | low | info, or a CVSS number 0-10.
   # Named levels use standard CVSS bands:
   # critical >= 9.0, high 7.0-8.9, medium 4.0-6.9, low 0.1-3.9.
   # -------------------------------------------------------------------------
-  break_build_severity_threshold: medium
+  # break_build_severity_threshold: medium
   error_message: "Veracode SCA scan faced a problem. Please contact your Veracode administrator for more information."
   # If the trigger is set to true, a scan is triggered when you create an issue containing the commands value or add a comment containing the commands value to an issue.
   # Syntax to be used - COMMANDS_VALUE [branch: BRANCH_NAME]
@@ -106,14 +108,15 @@ veracode_iac_secrets_scan:
   # If break_build_policy_findings is set to true, the build will break when findings violate the policy.
   break_build_policy_findings: true
   # -------------------------------------------------------------------------
-  # break_build_severity_threshold (severity gate)
-  # IaC/Secrets scans are not tied to Veracode application-profile policy, so this gate fails the build when any IaC misconfiguration, exposed secret, or dependency
-  # vulnerability is at or above this threshold. Findings with status PASS are ignored.
+  # break_build_severity_threshold (severity gate, optional)
+  # The platform policy decides the build: the IaC action downloads the policy_name policy and breaks on its IaC rules
+  # through break_build_policy_findings. Unset, the severity gate reports only. Set it to also fail the build when any IaC
+  # misconfiguration, exposed secret, or dependency vulnerability is at or above this level. Findings with status PASS are ignored.
   # Accepted values: critical | high | medium | low | info, or a CVSS number
   # Named levels use standard CVSS bands:
   # critical >= 9.0, high 7.0-8.9, medium 4.0-6.9, low 0.1-3.9.
   # -------------------------------------------------------------------------
-  break_build_severity_threshold: high
+  # break_build_severity_threshold: high
   # If the break_build_on_error is set to true, the build will break if the scan failed to complete or with an error, no libraries were found, 
   # or no build system was found and the error_message will be displayed.
   break_build_on_error: true

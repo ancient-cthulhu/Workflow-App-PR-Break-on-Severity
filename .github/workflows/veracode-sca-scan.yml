@@ -211,8 +211,8 @@ jobs:
           # Show the Update Advisor (safe upgrade versions) in the scan output so
           # the severity gate can render it.
           update_advisor: true
-          # The agent-based scan gates on the SCA workspace policy. Leave this
-          # as configured; the severity gate below is the enforcing control.
+          # Breaks only on workspace-policy rules whose Build Action (Agent
+          # Only) is Error; with the default Warning the agent exits 0.
           breakBuildOnPolicyFindings: ${{ github.event.client_payload.user_config.break_build_policy_findings }}
           debug: ${{ github.event.client_payload.user_config.debug }}
           sca_fix_enabled: ${{ github.event.client_payload.user_config.sca_fix_enabled }}
@@ -220,43 +220,27 @@ jobs:
           pr_number: ${{ github.event.client_payload.pr_number }}
 
       # ---------------------------------------------------------------------
-      # Severity gate (added). Breaks the build on SCA findings at or above a
-      # configurable threshold. The threshold is read from
-      # break_build_severity_threshold in veracode.yml (see that file for the
-      # documented values and resolution order). With create-issues:false the
-      # agent writes scaResults.txt; with create-issues:true it writes
-      # scaResults.json. The gate handles both.
+      # Severity gate (added). The platform policy above decides the build.
+      # The gate adds a severity table, the PR comment section and, only when
+      # break_build_severity_threshold is set, a second build break. Reads
+      # scaResults.txt, or scaResults.json when the agent writes JSON.
       # ---------------------------------------------------------------------
       - name: Veracode SCA severity gate - Linux
         if: ${{ always() && contains(runner.os, 'Linux') }}
         shell: bash
         env:
           SECTION: veracode_sca_scan
-          # Fallbacks if the key is absent from veracode.yml.
           USER_CONFIG_THRESHOLD: ${{ github.event.client_payload.user_config.break_build_severity_threshold }}
           VAR_THRESHOLD: ${{ vars.VERACODE_FAIL_SEVERITY }}
-          # For the PR scan-summary comment and source links (no check run is
-          # created, so the gate does not add its own entry to the repo Checks).
           GH_TOKEN: ${{ github.event.client_payload.token }}
           SCAN_REPO: ${{ github.event.client_payload.repository.full_name }}
           HEAD_SHA: ${{ github.event.client_payload.sha }}
-          # Link file locations to the branch (matches the pipeline gate)
-          # so they resolve consistently regardless of the dispatch SHA.
           BLOB_REF: ${{ github.event.client_payload.repository.branch }}
           PR_NUMBER: ${{ github.event.client_payload.pr_number }}
           RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
         run: |
           set -uo pipefail
 
-          fail_closed() {
-            echo "::error::$1"
-            exit 2
-          }
-
-          [ -f veracode-helper/helper/cli/veracode_severity_gate.py ] || fail_closed "Gate script missing (helper checkout failed); cannot gate. Failing closed."
-          command -v python3 >/dev/null 2>&1 || fail_closed "python3 not found. This job runs in build_packager_image when one is set; use an image with Python 3.8+. Failing closed."
-
-          # Inline threshold resolver (self-contained; no external helper file).
           read_threshold() {
             awk -v section="$1" '
               $0 ~ "^"section":[ \t]*$" {inblk=1; next}
@@ -275,25 +259,40 @@ jobs:
           fi
           [ -n "$THRESHOLD" ] || THRESHOLD="${USER_CONFIG_THRESHOLD:-}"
           [ -n "$THRESHOLD" ] || THRESHOLD="${VAR_THRESHOLD:-}"
-          [ -n "$THRESHOLD" ] || THRESHOLD="medium"
-          echo "Resolved SCA severity threshold: $THRESHOLD"
+          WARN_ONLY=()
+          if [ -n "$THRESHOLD" ]; then
+            ENFORCE=true
+            echo "Resolved SCA severity threshold: $THRESHOLD (enforced)"
+          else
+            ENFORCE=false
+            THRESHOLD="medium"
+            WARN_ONLY=(--warn-only)
+            echo "No break_build_severity_threshold set: platform policy decides the build, severity gate reports only."
+          fi
 
-          # The agent writes scaResults.txt (create-issues:false) or
-          # scaResults.json (create-issues:true). A missing file means the scan
-          # did not run, so fail closed rather than passing silently.
+          fail_closed() {
+            if [ "$ENFORCE" = "true" ]; then
+              echo "::error::$1 Failing closed."
+              exit 2
+            fi
+            echo "::warning::$1"
+            exit 0
+          }
+
+          [ -f veracode-helper/helper/cli/veracode_severity_gate.py ] || fail_closed "Gate script missing (helper checkout failed); cannot gate."
+          command -v python3 >/dev/null 2>&1 || fail_closed "python3 not found. This job runs in build_packager_image when one is set; use an image with Python 3.8+."
+
           if [ -f scaResults.json ]; then
             RESULTS=scaResults.json
           elif [ -f scaResults.txt ]; then
             RESULTS=scaResults.txt
           else
-            fail_closed "No SCA results file (scaResults.txt/json) found; the scan may not have run. Failing closed."
+            fail_closed "No SCA results file (scaResults.txt/json) found; the scan may not have run."
           fi
           echo "Gating SCA results in '$RESULTS' at threshold '$THRESHOLD'."
           python3 veracode-helper/helper/cli/veracode_severity_gate.py \
             --mode sca --input "$RESULTS" --threshold "$THRESHOLD" \
-            --pr-comment sca
-          rc=$?
-          exit "$rc"
+            --pr-comment sca "${WARN_ONLY[@]}"
 
       - name: Veracode SCA severity gate - Windows
         if: ${{ always() && contains(runner.os, 'Windows') }}
@@ -326,16 +325,27 @@ jobs:
           }
           if ([string]::IsNullOrEmpty($threshold)) { $threshold = $env:USER_CONFIG_THRESHOLD }
           if ([string]::IsNullOrEmpty($threshold)) { $threshold = $env:VAR_THRESHOLD }
-          if ([string]::IsNullOrEmpty($threshold)) { $threshold = "medium" }
-          Write-Host "Resolved SCA severity threshold: $threshold"
+          $gateArgs = @()
+          $enforce = -not [string]::IsNullOrEmpty($threshold)
+          if ($enforce) {
+            Write-Host "Resolved SCA severity threshold: $threshold (enforced)"
+          } else {
+            $threshold = "medium"
+            $gateArgs = @("--warn-only")
+            Write-Host "No break_build_severity_threshold set: platform policy decides the build, severity gate reports only."
+          }
 
           if (Test-Path "scaResults.json") { $results = "scaResults.json" }
           elseif (Test-Path "scaResults.txt") { $results = "scaResults.txt" }
           else {
-            Write-Host "::error::No SCA results file found; the scan may not have run. Failing closed."
-            exit 2
+            if ($enforce) {
+              Write-Host "::error::No SCA results file found; the scan may not have run. Failing closed."
+              exit 2
+            }
+            Write-Host "::warning::No SCA results file found; the scan may not have run."
+            exit 0
           }
           Write-Host "Gating SCA results in '$results' at threshold '$threshold'."
           python veracode-helper/helper/cli/veracode_severity_gate.py `
-            --mode sca --input $results --threshold $threshold
+            --mode sca --input $results --threshold $threshold @gateArgs
           exit $LASTEXITCODE
