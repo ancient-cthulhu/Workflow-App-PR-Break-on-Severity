@@ -4,6 +4,8 @@ Adds a configurable, build-breaking severity gate to the Veracode GitHub Workflo
 
 This is an overlay on top of the Veracode GitHub Workflow Integration repo. The files in this repo are placed at the same paths as the integration repo, so you copy them in over the existing files.
 
+Synced with [`veracode/github-actions-integration@f671628`](https://github.com/veracode/github-actions-integration/commit/f671628c48ec6c16a117bb91b8c3d7aa8145fdc8) (2026-12-04).
+
 -----
 
 ## How It Works
