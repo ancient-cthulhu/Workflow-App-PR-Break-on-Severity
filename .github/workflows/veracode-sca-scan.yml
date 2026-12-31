@@ -58,45 +58,54 @@ jobs:
           echo "Running final cleanup..."
           Remove-Item -Recurse -Force "$env:GITHUB_WORKSPACE\*"
 
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: ${{ github.event.client_payload.repository.full_name }}
-          ref: ${{ github.event.client_payload.repository.branch }}
+          ref: ${{ github.event.client_payload.sha || github.event.client_payload.repository.branch }}
           token: ${{ github.event.client_payload.token }}
-      - uses: actions/checkout@v6
+          persist-credentials: false
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           path: 'veracode-helper'
+          persist-credentials: false
 
       - name: Run Pre-Build Dependency - Linux
         if: contains(runner.os, 'Linux')
         shell: bash
+        env:
+          PREDEP_CMD: ${{ github.event.client_payload.user_config.build_predependency_command }}
         run: |
-          if [[ -n "${{ github.event.client_payload.user_config.build_predependency_command }}" ]]; then
+          if [[ -n "$PREDEP_CMD" ]]; then
             echo "Executing Pre-Build Dependency.."
-            ${{ github.event.client_payload.user_config.build_predependency_command }}
+            bash -c "$PREDEP_CMD"
           else
             echo "No Pre-Build Dependency provided."
           fi
-          
+
       - name: Run Pre-Build Dependency - Windows
         if: contains(runner.os, 'Windows')
         shell: pwsh
+        env:
+          PREDEP_CMD: ${{ github.event.client_payload.user_config.build_predependency_command }}
         run: |
-          if (-not [string]::IsNullOrEmpty("${{ github.event.client_payload.user_config.build_predependency_command }}")) {
+          if (-not [string]::IsNullOrEmpty($env:PREDEP_CMD)) {
             Write-Host "Executing Pre-Build Dependency.."
-            Invoke-Expression "${{ github.event.client_payload.user_config.build_predependency_command }}"
+            Invoke-Expression $env:PREDEP_CMD
           } else {
             Write-Host "No Pre-Build Dependency provided."
           }
 
       - name: Find yarn JS apps using workspaces - Linux
         if: contains(runner.os, 'Linux')
+        env:
+          REPO_OWNER: ${{ github.event.client_payload.repository.owner }}
+          REPO_NAME: ${{ github.event.client_payload.repository.name }}
         run: |
           if [ -f "package.json" ] && [ -f "pnpm-lock.yaml" ] && [ -f "pnpm-workspace.yaml" ]; then
             echo "- The file package.json, pnpm-lock.yml and pnpm-workspace.yaml exist. This looks like a PNPM workspace project."
             if grep -q "workspaces" "package.json"; then
               echo "-- The package.json file contains workspaces - running PNPM lockfile generator"
-          	  node veracode-helper/helper/pnpm-helper.js --folder "$GITHUB_WORKSPACE" --intRepoPrefix '${{ github.event.client_payload.repository.owner }}' --repoName '${{ github.event.client_payload.repository.name }}'
+              node veracode-helper/helper/pnpm-helper.js --folder "$GITHUB_WORKSPACE" --intRepoPrefix "$REPO_OWNER" --repoName "$REPO_NAME"
             else
               echo "-- The package.json file does not contain workspace - this will fail - exiting"
             fi
@@ -133,6 +142,9 @@ jobs:
       - name: Find yarn JS apps using workspaces - Windows
         shell: pwsh
         if: contains(runner.os, 'Windows')
+        env:
+          REPO_OWNER: ${{ github.event.client_payload.repository.owner }}
+          REPO_NAME: ${{ github.event.client_payload.repository.name }}
         run: |
           if ((Test-Path "package.json") -and (Test-Path "pnpm-lock.yaml") -and (Test-Path "pnpm-workspace.yaml")) {
           Write-Host "- The files package.json, pnpm-lock.yaml, and pnpm-workspace.yaml exist. This looks like a PNPM workspace project."
@@ -141,8 +153,8 @@ jobs:
                   Write-Host "-- The package.json file contains workspaces - running PNPM lockfile generator"
                   node "veracode-helper/helper/pnpm-helper.js" `
                     --folder "$env:GITHUB_WORKSPACE" `
-                    --intRepoPrefix "${{ github.event.client_payload.repository.owner }}" `
-                    --repoName "${{ github.event.client_payload.repository.name }}"
+                    --intRepoPrefix "$env:REPO_OWNER" `
+                    --repoName "$env:REPO_NAME"
               }
               else {
                   Write-Host "-- The package.json file does not contain workspaces - exiting"
@@ -185,13 +197,12 @@ jobs:
             Remove-Item -Recurse -Force "veracode-helper" -ErrorAction SilentlyContinue
 
       - name: Check out to get veracode CLI
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           path: 'veracode-helper'
           fetch-depth: 0
+          persist-credentials: false
           sparse-checkout-cone-mode: false
-          # veracode.yml is included so the severity gate can read
-          # break_build_severity_threshold directly from it at scan time.
           sparse-checkout: |
             helper/cli/*
             veracode.yml
@@ -202,7 +213,7 @@ jobs:
           JAVA_OPTS: -Xms2g -Xmx4g
           VERACODE_API_KEY_ID: '${{ secrets.VERACODE_API_ID }}'
           VERACODE_API_KEY_SECRET: '${{ secrets.VERACODE_API_KEY }}'
-        uses: veracode/veracode-sca@v2.1.20
+        uses: veracode/veracode-sca@aeeb6aaa608a49195cab32c44b75db4f6a07a2df # v2.1.20
         with:
           github_token: ${{ secrets.GITHUB_TOKEN }}
           create-issues: false
@@ -252,21 +263,22 @@ jobs:
                 print line; exit
               }' "$2" 2>/dev/null | sed "s/[\"']//g" | sed "s/[[:space:]]*\$//"
           }
-          THRESHOLD=""
-          [ -f ./veracode.yml ] && THRESHOLD="$(read_threshold "$SECTION" ./veracode.yml)"
-          if [ -z "$THRESHOLD" ] && [ -f veracode-helper/veracode.yml ]; then
-            THRESHOLD="$(read_threshold "$SECTION" veracode-helper/veracode.yml)"
-          fi
-          [ -n "$THRESHOLD" ] || THRESHOLD="${USER_CONFIG_THRESHOLD:-}"
-          [ -n "$THRESHOLD" ] || THRESHOLD="${VAR_THRESHOLD:-}"
-          WARN_ONLY=()
+          REPO_THRESHOLD=""
+          [ -f ./veracode.yml ] && REPO_THRESHOLD="$(read_threshold "$SECTION" ./veracode.yml)"
+          [ -n "$REPO_THRESHOLD" ] || REPO_THRESHOLD="${USER_CONFIG_THRESHOLD:-}"
+          ORG_THRESHOLD=""
+          [ -f veracode-helper/veracode.yml ] && ORG_THRESHOLD="$(read_threshold "$SECTION" veracode-helper/veracode.yml)"
+          [ -n "$ORG_THRESHOLD" ] || ORG_THRESHOLD="${VAR_THRESHOLD:-}"
+          THRESHOLD="${REPO_THRESHOLD:-$ORG_THRESHOLD}"
+          GATE_EXTRA=()
+          [ -n "$ORG_THRESHOLD" ] && GATE_EXTRA+=(--org-threshold "$ORG_THRESHOLD")
           if [ -n "$THRESHOLD" ]; then
             ENFORCE=true
             echo "Resolved SCA severity threshold: $THRESHOLD (enforced)"
           else
             ENFORCE=false
             THRESHOLD="medium"
-            WARN_ONLY=(--report-only)
+            GATE_EXTRA+=(--report-only)
             echo "No break_build_severity_threshold set: platform policy decides the build, severity gate reports only."
           fi
 
@@ -292,7 +304,7 @@ jobs:
           echo "Gating SCA results in '$RESULTS' at threshold '$THRESHOLD'."
           python3 veracode-helper/helper/cli/veracode_severity_gate.py \
             --mode sca --input "$RESULTS" --threshold "$THRESHOLD" \
-            --pr-comment sca ${WARN_ONLY[@]+"${WARN_ONLY[@]}"}
+            --pr-comment sca ${GATE_EXTRA[@]+"${GATE_EXTRA[@]}"}
 
       - name: Veracode SCA severity gate - Windows
         if: ${{ always() && contains(runner.os, 'Windows') }}
@@ -318,20 +330,21 @@ jobs:
             return ""
           }
 
-          $threshold = ""
-          if (Test-Path ./veracode.yml) { $threshold = Read-Threshold $env:SECTION ./veracode.yml }
-          if ([string]::IsNullOrEmpty($threshold) -and (Test-Path veracode-helper/veracode.yml)) {
-            $threshold = Read-Threshold $env:SECTION veracode-helper/veracode.yml
-          }
-          if ([string]::IsNullOrEmpty($threshold)) { $threshold = $env:USER_CONFIG_THRESHOLD }
-          if ([string]::IsNullOrEmpty($threshold)) { $threshold = $env:VAR_THRESHOLD }
+          $repoThreshold = ""
+          if (Test-Path ./veracode.yml) { $repoThreshold = Read-Threshold $env:SECTION ./veracode.yml }
+          if ([string]::IsNullOrEmpty($repoThreshold)) { $repoThreshold = $env:USER_CONFIG_THRESHOLD }
+          $orgThreshold = ""
+          if (Test-Path veracode-helper/veracode.yml) { $orgThreshold = Read-Threshold $env:SECTION veracode-helper/veracode.yml }
+          if ([string]::IsNullOrEmpty($orgThreshold)) { $orgThreshold = $env:VAR_THRESHOLD }
+          $threshold = if (-not [string]::IsNullOrEmpty($repoThreshold)) { $repoThreshold } else { $orgThreshold }
           $gateArgs = @()
+          if (-not [string]::IsNullOrEmpty($orgThreshold)) { $gateArgs += @("--org-threshold", $orgThreshold) }
           $enforce = -not [string]::IsNullOrEmpty($threshold)
           if ($enforce) {
             Write-Host "Resolved SCA severity threshold: $threshold (enforced)"
           } else {
             $threshold = "medium"
-            $gateArgs = @("--report-only")
+            $gateArgs += @("--report-only")
             Write-Host "No break_build_severity_threshold set: platform policy decides the build, severity gate reports only."
           }
 

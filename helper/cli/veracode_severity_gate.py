@@ -34,6 +34,7 @@ import os
 import re
 import sys
 from typing import Any, Dict, List, Optional, Sequence, Tuple
+from urllib.parse import urlparse
 
 # Exit codes.
 EXIT_PASS = 0
@@ -100,20 +101,35 @@ def cvss_rank(cvss: Any) -> Optional[int]:
     return SIGNAL_RANK.get(cvss_to_label(cvss))
 
 
-def sanitize(text: Optional[str], limit: int) -> str:
-    """Make a finding string safe for a Markdown table cell and for logs.
+_ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b[@-_]")
+_CTRL_RE = re.compile(r"[\x00-\x1f\x7f]")
+_MD_SPECIALS = re.compile(r"([\\`*_{}\[\]()<>#+!|~])")
 
-    Collapses newlines/tabs (which would split table rows or be parsed as
-    workflow commands), neutralizes a leading '::', escapes pipes, truncates.
-    """
+
+def sanitize(text: Optional[str], limit: int) -> str:
     s = (text or "")
     s = s.replace("\r", " ").replace("\n", " ").replace("\t", " ")
+    s = _ANSI_RE.sub("", s)
+    s = _CTRL_RE.sub("", s)
     s = re.sub(r"\s+", " ", s).strip()
     if s.startswith("::"):
         s = s.replace("::", ": ", 1)
     if len(s) > limit:
         s = s[: limit - 1].rstrip() + "\u2026"
     return s.replace("|", "\\|")
+
+
+def md_escape(text: Optional[str], limit: int) -> str:
+    return _MD_SPECIALS.sub(r"\\\1", sanitize(text, limit).replace("\\|", "|"))
+
+
+def safe_url(url: Optional[str]) -> str:
+    s = (url or "").strip()
+    if not s or len(s) > 2000:
+        return ""
+    if any(c in s for c in "\n\r\t <>\"'\\`"):
+        return ""
+    return s if re.match(r"^https?://[^\s/@]+\.[^\s]+$", s, re.IGNORECASE) else ""
 
 
 # --------------------------------------------------------------------------- #
@@ -178,30 +194,26 @@ def id_url(ident: Optional[str]) -> Optional[str]:
 
 
 def _md_link(text: str, url: Optional[str], limit: int) -> str:
-    safe = sanitize(text, limit)
-    if url and safe:
-        return f"[{safe}]({url})"
-    return safe
+    clean_target = safe_url(url)
+    escaped = md_escape(text, limit)
+    if clean_target and escaped:
+        return f"[{escaped}]({clean_target})"
+    return escaped
 
 
 def finding_location_cell(f: "Finding") -> str:
-    """A compact, linked location for one finding.
-
-    The display text is shortened to the file name (plus line) so a long source
-    path does not dominate the table; the link still targets the full path.
-    """
     if f.file:
         base = f.file.rsplit("/", 1)[-1]
         disp = base + (f":{f.line}" if f.line else "")
         return _md_link(disp, github_blob_url(f.file, f.line), 60)
     if f.location:
-        return sanitize(f.location, 80)
-    return "\u2014"  # em dash placeholder for unknown
+        return md_escape(f.location, 80)
+    return "-"
 
 
 def finding_id_cell(f: "Finding") -> str:
     if not f.ident:
-        return "\u2014"
+        return "-"
     return _md_link(f.ident, f.ref_url or id_url(f.ident), 40)
 
 
@@ -406,13 +418,13 @@ def parse_iac(data: Any) -> List[Finding]:
         target = c.get("Target", "")
         start = cause.get("StartLine")
         loc = target if provider in ("", target) else f"{provider}: {target}"
-        # Link the rule to its own non-Aqua reference (e.g. Docker docs, CIS)
-        # rather than the Aqua Vulnerability Database.
         ref_url = ""
         for u in (c.get("References") or c.get("references") or []):
             if isinstance(u, str) and "aquasec" not in u.lower():
-                ref_url = u
-                break
+                candidate = safe_url(u)
+                if candidate:
+                    ref_url = candidate
+                    break
         message = c.get("Message") or c.get("message") or ""
         findings.append(Finding(
             "Misconfiguration", c.get("Severity") or c.get("severity"),
@@ -649,9 +661,10 @@ def parse_pipeline(data: Any) -> List[Finding]:
 # --------------------------------------------------------------------------- #
 # Threshold handling
 # --------------------------------------------------------------------------- #
-class Threshold:
-    """A validated gate threshold: either a numeric CVSS cut or a label rank."""
+BAND_FLOOR_CVSS = {0: 0.0, 1: 0.1, 2: 4.0, 3: 7.0, 4: 9.0}
 
+
+class Threshold:
     def __init__(self, raw: str) -> None:
         self.raw = str(raw).strip()
         self.numeric: Optional[float] = None
@@ -672,16 +685,30 @@ class Threshold:
         self.numeric = value
         self.rank = SIGNAL_RANK[cvss_to_label(value)]
 
+    @property
+    def strictness_order(self) -> Tuple[int, float]:
+        cut = self.numeric if self.numeric is not None else BAND_FLOOR_CVSS[self.rank]
+        return (self.rank, cut)
+
     def gates(self, finding: Finding) -> bool:
         if self.numeric is not None and finding.cvss is not None:
-            # Exact CVSS comparison when the finding carries a score.
             try:
                 return float(finding.cvss) >= self.numeric
             except (TypeError, ValueError):
                 pass
-        # Label thresholds, and numeric thresholds against findings with no
-        # usable score (misconfigurations, secrets), use the band/rank.
         return finding.effective_rank >= self.rank
+
+
+def enforce_org_ceiling(requested: Threshold,
+                        org_ceiling: Optional[Threshold]) -> Tuple[Threshold, Optional[str]]:
+    if org_ceiling is None:
+        return requested, None
+    if requested.strictness_order > org_ceiling.strictness_order:
+        msg = (f"Repository threshold '{requested.raw}' is less strict than "
+               f"organization threshold '{org_ceiling.raw}'; enforcing "
+               f"'{org_ceiling.raw}'.")
+        return org_ceiling, msg
+    return requested, None
 
 
 # --------------------------------------------------------------------------- #
@@ -698,8 +725,8 @@ def _finding_row(f: "Finding") -> str:
     sev = f"{BAND_DOT.get(f.band, '')} {f.band.capitalize()}"
     if f.cvss is not None:
         sev += f" ({f.cvss})"
-    return (f"| {sev} | {sanitize(f.category, 20)} | {finding_id_cell(f)} | "
-            f"{sanitize(f.title, 100)} | {finding_location_cell(f)} |")
+    return (f"| {sev} | {md_escape(f.category, 20)} | {finding_id_cell(f)} | "
+            f"{md_escape(f.title, 100)} | {finding_location_cell(f)} |")
 
 
 # Category grouping for the detail sections (IaC has vulnerabilities,
@@ -739,15 +766,13 @@ def _vuln_id_cell(f: "Finding") -> str:
 
 
 def _pkg_cell(f: "Finding") -> str:
-    # Package coordinate, linked to the manifest file when it resolves.
     if f.file:
         return _md_link(f.location, github_blob_url(f.file, f.line), 50)
-    return sanitize(f.location, 50)
+    return md_escape(f.location, 50)
 
 
 def _group_render(cat: str, items: Sequence["Finding"],
                   show_fix: bool = True) -> Tuple[List[str], List[str]]:
-    """Header lines and row lines tailored to a finding category."""
     if cat == "Vulnerability":
         has_ver = any(f.version for f in items)
         has_fix = show_fix and any(f.fix for f in items)
@@ -762,16 +787,13 @@ def _group_render(cat: str, items: Sequence["Finding"],
         def row(f: "Finding") -> str:
             cells = [_sev_cell(f), _vuln_id_cell(f), _pkg_cell(f)]
             if has_ver:
-                cells.append(sanitize(f.version, 20) or "\u2014")
+                cells.append(md_escape(f.version, 20) or "-")
             if has_fix:
-                cells.append(sanitize(f.fix or "\u2014", 30))
-            cells.append(sanitize(f.title, 90))
+                cells.append(md_escape(f.fix, 30) or "-")
+            cells.append(md_escape(f.title, 90))
             return "| " + " | ".join(cells) + " |"
 
         return header, [row(f) for f in items]
-    # Misconfigurations, secrets, flaws. Add a Description column when the
-    # findings carry one (misconfigurations do). Kept long since these are
-    # typically short one-liners.
     has_desc = any(f.fix for f in items)
     cols = ["Severity", "ID", "Finding", "Location"]
     if has_desc:
@@ -779,10 +801,10 @@ def _group_render(cat: str, items: Sequence["Finding"],
     header = ["| " + " | ".join(cols) + " |", "|" + ":--|" * len(cols)]
 
     def grow(f: "Finding") -> str:
-        cells = [_sev_cell(f), finding_id_cell(f), sanitize(f.title, 120),
+        cells = [_sev_cell(f), finding_id_cell(f), md_escape(f.title, 120),
                  finding_location_cell(f)]
         if has_desc:
-            cells.append(sanitize(f.fix or "\u2014", 300))
+            cells.append(md_escape(f.fix, 300) or "-")
         return "| " + " | ".join(cells) + " |"
 
     return header, [grow(f) for f in items]
@@ -792,7 +814,7 @@ def _finding_row_grouped(f: "Finding") -> str:
     sev = f"{BAND_DOT.get(f.band, '')} {f.band.capitalize()}"
     if f.cvss is not None:
         sev += f" ({f.cvss})"
-    return (f"| {sev} | {finding_id_cell(f)} | {sanitize(f.title, 100)} | "
+    return (f"| {sev} | {finding_id_cell(f)} | {md_escape(f.title, 100)} | "
             f"{finding_location_cell(f)} |")
 
 
@@ -1000,10 +1022,12 @@ def build_comment_section(sid: str, findings: Sequence[Finding],
     head += counts_rows + [""]
 
     links = []
-    if report_url:
-        links.append(f'<a href="{report_url}">Full report on Veracode platform</a>')
-    if run_url:
-        links.append(f'<a href="{run_url}">View run</a>')
+    clean_report_url = safe_url(report_url)
+    clean_run_url = safe_url(run_url)
+    if clean_report_url:
+        links.append(f'<a href="{clean_report_url}">Full report on Veracode platform</a>')
+    if clean_run_url:
+        links.append(f'<a href="{clean_run_url}">View run</a>')
     footer = ("<sub>Automated by the Veracode severity gate"
               + (" \u00b7 " + " \u00b7 ".join(links) if links else "") + "</sub>")
 
@@ -1048,7 +1072,7 @@ def _advisor_details(advisories: Optional[Sequence[Dict[str, str]]]) -> List[str
              header, sep]
     for a in advisories:
         lines.append("| " + " | ".join(
-            sanitize(a.get(k, ""), 50) for k, _ in keys) + " |")
+            md_escape(a.get(k, ""), 50) for k, _ in keys) + " |")
     lines += ["", "</details>", ""]
     return lines
 
@@ -1060,8 +1084,12 @@ def _comment_body(sid: str, section_md: str) -> str:
 def _gh_request(api: str, method: str, path: str, token: str,
                 payload: Optional[dict] = None):
     import urllib.request
+    full_url = path if "://" in path else api.rstrip("/") + "/" + path.lstrip("/")
+    parsed = urlparse(full_url)
+    if parsed.scheme != "https" or not parsed.netloc:
+        raise ValueError(f"Refusing non-HTTPS GitHub API URL: {parsed.scheme or 'missing'}")
     data = json.dumps(payload).encode("utf-8") if payload is not None else None
-    req = urllib.request.Request(api.rstrip("/") + path, data=data, method=method)
+    req = urllib.request.Request(full_url, data=data, method=method)
     req.add_header("Authorization", f"Bearer {token}")
     req.add_header("Accept", "application/vnd.github+json")
     req.add_header("X-GitHub-Api-Version", "2022-11-28")
@@ -1197,7 +1225,11 @@ def load_findings(mode: str, raw: str, include_outdated: bool) -> List[Finding]:
 
 
 def run(args: argparse.Namespace) -> int:
-    threshold = Threshold(args.threshold)  # validated up front
+    requested = Threshold(args.threshold)
+    org_ceiling = Threshold(args.org_threshold) if args.org_threshold else None
+    threshold, clamp_note = enforce_org_ceiling(requested, org_ceiling)
+    if clamp_note:
+        print(f"::warning::{clamp_note}")
 
     if not os.path.exists(args.input):
         msg = f"Results file not found: {args.input}."
@@ -1218,10 +1250,9 @@ def run(args: argparse.Namespace) -> int:
     except Exception:  # noqa: BLE001 - never let link polish affect the gate
         pass
 
-    # For the SCA text report, the summary counts can exceed the issue list
-    # (the agent omits some entries, e.g. low severity, from the issue list).
-    # Note it rather than failing, so results and the report link still show.
-    note = None
+    notes: List[str] = []
+    if clamp_note:
+        notes.append(clamp_note)
     advisories: List[Dict[str, str]] = []
     if args.mode == "sca" and raw.lstrip()[:1] not in ("{", "["):
         advisories = parse_sca_update_advisor(raw)
@@ -1230,9 +1261,10 @@ def run(args: argparse.Namespace) -> int:
         if reported is not None:
             parsed = sum(1 for f in findings if f.category == "Vulnerability")
             if parsed < reported:
-                note = ("This summary shows as many findings as fit within "
-                        "GitHub's character limit. See the full report on the "
-                        "Veracode platform for the complete list.")
+                notes.append("This summary shows as many findings as fit within "
+                             "GitHub's character limit. See the full report on the "
+                             "Veracode platform for the complete list.")
+    note = " ".join(notes) if notes else None
 
     report, gated = build_report(findings, threshold, args.mode, note, args.report_only)
     emit(report)
@@ -1257,6 +1289,8 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--input", required=True, help="Path to the results file")
     ap.add_argument("--threshold", default="medium",
                     help="critical|high|medium|low|info or a CVSS number in [0, 10]")
+    ap.add_argument("--org-threshold", default=None,
+                    help="Optional org-level threshold ceiling; repository thresholds cannot weaken it")
     ap.add_argument("--include-outdated", action="store_true",
                     help="SCA text mode: also gate on Outdated Library issues")
     ap.add_argument("--warn-only", action="store_true",

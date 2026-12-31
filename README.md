@@ -130,17 +130,15 @@ The key is read directly from `veracode.yml` at scan time. It is not passed thro
 
 ## Threshold Resolution
 
-The gate resolves the threshold in this order, first non-empty wins:
+The gate resolves both a repository threshold and an organization ceiling:
 
-|Order|Source                                                  |Use case                                  |
+|Order|Source                                                  |Role                                      |
 |-----|--------------------------------------------------------|------------------------------------------|
-|1    |`break_build_severity_threshold` in the scanned repo's `veracode.yml`|Per-repo override                         |
-|2    |`break_build_severity_threshold` in the integration repo's `veracode.yml`|Org default                               |
-|3    |`user_config.break_build_severity_threshold` from the dispatch payload|Only if Veracode ever forwards it          |
-|4    |`VERACODE_FAIL_SEVERITY` GitHub Actions variable        |Optional UI override                      |
-|5    |None: report only, table and comment marked against `medium`|Platform policy decides the build      |
+|1    |`break_build_severity_threshold` in the scanned repo's `veracode.yml` (or `user_config.break_build_severity_threshold`)|Per-repo threshold (can opt in or tighten the org default, never weaken it)|
+|2    |`break_build_severity_threshold` in the integration repo's `veracode.yml` (or `VERACODE_FAIL_SEVERITY` Actions variable)|Org default and enforced ceiling          |
+|3    |None: report only, table and comment marked against `medium`|Platform policy decides the build      |
 
-A scanned repo that ships its own `veracode.yml` therefore overrides the org default without touching the workflow. The step log prints `Resolved ... severity threshold: <value> (enforced)`, or `No break_build_severity_threshold set` when it reports only.
+When an org threshold is set, a scanned repo's `veracode.yml` can set a stricter threshold (for example `medium` under an org `high` default), but any weaker value (for example `critical` or `10.0`) is clamped to the org threshold with a warning. The step log prints `Resolved ... severity threshold: <value> (enforced)`, or `No break_build_severity_threshold set` when it reports only.
 
 -----
 
@@ -211,6 +209,7 @@ The SCA and IaC gates break the build only when a threshold is set; the pipeline
 |`--mode`            |Yes     |`iac`, `sca` or `pipeline`                                         |
 |`--input`           |Yes     |Path to the results file                                           |
 |`--threshold`       |No      |`critical|high|medium|low|info` or a CVSS number in [0, 10]. Default `medium`|
+|`--org-threshold`   |No      |Optional org-level ceiling; repository thresholds cannot weaken it |
 |`--include-outdated`|No      |SCA only. Also gate `Outdated Library` issues                      |
 |`--warn-only`       |No      |Report but never fail the build; evaluation errors become warnings |
 |`--report-only`     |No      |`--warn-only`, labelled **Report only** instead of Passed/Failed   |
@@ -243,8 +242,9 @@ CVSS scores map to bands using the standard Veracode banding:
 ## Security Notes
 
 - No new secrets are introduced. The IaC CLI scan reuses the existing `VERACODE_API_ID` and `VERACODE_API_KEY` via HMAC environment variables.
-- The gate script has no `subprocess`/shell usage and no third-party dependencies. Its only network calls go to the GitHub API with `GH_TOKEN`: the PR comment, and file-path lookups for source links. The threshold is passed as a single quoted argument and validated, so a hostile `veracode.yml` value cannot execute.
-- Finding text is sanitized (newlines and tabs collapsed, leading `::` neutralized, pipes escaped) before it reaches the Markdown summary or the log.
+- The gate script has no `subprocess`/shell usage and no third-party dependencies. Its only network calls go to the HTTPS GitHub API with `GH_TOKEN`: the PR comment, and file-path lookups for source links. The threshold is passed through environment variables and validated against an optional org ceiling (`--org-threshold`), so a hostile `veracode.yml` value in a PR cannot execute or weaken an org gate.
+- Finding text is sanitized (ANSI and control characters stripped, newlines and tabs collapsed, leading `::` neutralized, pipes and Markdown link delimiters escaped, and external URLs restricted to valid `http(s)://` targets) before it reaches the Markdown summary, PR comment, or log.
+- Workflow actions are pinned to full commit SHAs, and untrusted workflow inputs/payload fields are bound via `env:` blocks rather than inline shell interpolation.
 - The IaC gate writes its results JSON to a temp directory under `RUNNER_TEMP`, which is removed on step exit.
 
 -----

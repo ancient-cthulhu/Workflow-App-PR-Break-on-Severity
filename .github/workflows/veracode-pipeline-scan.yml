@@ -64,11 +64,12 @@ jobs:
 
     steps:
       - name: checkout repo
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
       
-      # get the compiled binary from a previous job
       - name: get archive
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: veracode-artifact
           path: ./veracode_artifact_directory
@@ -91,27 +92,32 @@ jobs:
         file: ${{fromJson(needs.prepare_pipeline_scan.outputs.matrix_files)}}
 
     steps:
-      - uses: actions/checkout@v6
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           repository: ${{ inputs.owner }}/${{ inputs.repo }}
           ref: ${{ inputs.ref }}
           token: ${{ inputs.token }}
+          persist-credentials: false
 
       - name: get archive
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: veracode-artifact
           path: ./veracode_artifact_directory
       - name: Debug Matrix Content
+        env:
+          MATRIX_FILES: ${{ needs.prepare_pipeline_scan.outputs.matrix_files }}
+          CURRENT_MATRIX: ${{ toJSON(matrix) }}
+          CURRENT_FILE: ${{ matrix.file }}
         run: |
-          echo "Raw matrix files: ${{ needs.prepare_pipeline_scan.outputs.matrix_files }}"
-          echo "Current Matrix: ${{ matrix }}"
-          echo "Current File: ${{ matrix.file }}"
+          echo "Raw matrix files: $MATRIX_FILES"
+          echo "Current Matrix: $CURRENT_MATRIX"
+          echo "Current File: $CURRENT_FILE"
 
       - name: Veracode Pipeline-Scan
         if: always()
         id: pipeline-scan
-        uses: veracode/Veracode-pipeline-scan-action@v1.0.25
+        uses: veracode/Veracode-pipeline-scan-action@7f47f30da5b5675f0362c7ddd904c714a8207940 # v1.0.25
         with:
           vid: ${{ secrets.VERACODE_API_ID }}
           vkey: ${{ secrets.VERACODE_API_KEY }}
@@ -131,7 +137,7 @@ jobs:
       - name: Veracode Pipeline Results
         if: always()
         id: prepare-results
-        uses: veracode/github-actions-integration-helper@v0.1.12
+        uses: veracode/github-actions-integration-helper@3737f7e6e208b0a571bf0d8b33d8007be23f9bbc # v0.1.12
         with:
           action: 'preparePipelineResults'
           token: ${{ inputs.token }}
@@ -147,7 +153,7 @@ jobs:
 
       - name: Convert pipeline scan output to SARIF format
         if: ${{ inputs.create_code_scanning_alert && always() }}
-        uses: Veracode/veracode-pipeline-scan-results-to-sarif@v2.0.5
+        uses: Veracode/veracode-pipeline-scan-results-to-sarif@a968aed9d556a0af204bf6dc7f8f1884e19839bc # v2.0.5
         with:
           pipeline-results-json: mitigated_${{ strategy.job-index }}-filtered_results.json
           output-results-sarif: veracode-results.sarif
@@ -159,7 +165,7 @@ jobs:
 
       - name: Create flaws as issues
         if: ${{ inputs.create_issue && always() }}
-        uses: veracode/veracode-flaws-to-issues@v2.2.26
+        uses: veracode/veracode-flaws-to-issues@9261309141b9a0237063aa495800cd05558fffb6 # v2.2.26
         with:
           scan-results-json: mitigated_${{ strategy.job-index }}-filtered_results.json
           repo_owner: ${{ inputs.owner }}
@@ -167,11 +173,9 @@ jobs:
           repo_name: ${{ inputs.repo }}
           commitHash: ${{ inputs.sha }}
 
-      # SEVERITY GATE (added): publish this matrix shard's filtered results so the
-      # pipeline_severity_gate job can aggregate findings across all shards.
       - name: Upload pipeline results for the severity gate
         if: always()
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: veracode-pipeline-gate-${{ strategy.job-index }}
           path: ${{ strategy.job-index }}-filtered_results.json
@@ -191,7 +195,7 @@ jobs:
       - name: Download pipeline result shards
         if: always()
         continue-on-error: true
-        uses: actions/download-artifact@v7
+        uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           pattern: veracode-pipeline-gate-*
           path: pipeline-gate-results
@@ -199,10 +203,11 @@ jobs:
 
       - name: Check out severity gate and config
         if: always()
-        uses: actions/checkout@v6
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           path: veracode-helper
           fetch-depth: 1
+          persist-credentials: false
           sparse-checkout-cone-mode: false
           sparse-checkout: |
             helper/cli/*
@@ -242,11 +247,14 @@ jobs:
                 print line; exit
               }' "$2" 2>/dev/null | sed "s/[\"']//g" | sed "s/[[:space:]]*\$//"
           }
-          THRESHOLD=""
-          [ -f veracode-helper/veracode.yml ] && THRESHOLD="$(read_threshold "$SECTION" veracode-helper/veracode.yml)"
-          [ -n "$THRESHOLD" ] || THRESHOLD="${USER_CONFIG_THRESHOLD:-}"
-          [ -n "$THRESHOLD" ] || THRESHOLD="${VAR_THRESHOLD:-}"
+          ORG_THRESHOLD=""
+          [ -f veracode-helper/veracode.yml ] && ORG_THRESHOLD="$(read_threshold "$SECTION" veracode-helper/veracode.yml)"
+          [ -n "$ORG_THRESHOLD" ] || ORG_THRESHOLD="${VAR_THRESHOLD:-}"
+          REPO_THRESHOLD="${USER_CONFIG_THRESHOLD:-}"
+          THRESHOLD="${REPO_THRESHOLD:-$ORG_THRESHOLD}"
           [ -n "$THRESHOLD" ] || THRESHOLD="medium"
+          GATE_EXTRA=()
+          [ -n "$ORG_THRESHOLD" ] && GATE_EXTRA+=(--org-threshold "$ORG_THRESHOLD")
           echo "Resolved pipeline severity threshold: $THRESHOLD"
 
           shopt -s nullglob
@@ -256,18 +264,15 @@ jobs:
             exit 0
           fi
 
-          # Merge findings across all shards into one document for the gate.
           python3 -c 'import json,glob; a=[]; [a.extend(json.load(open(f)).get("findings") or []) for f in glob.glob("pipeline-gate-results/*filtered_results.json")]; json.dump({"findings":a}, open("merged.json","w"))'
 
-          # --warn-only: report and post the comment section without breaking the
-          # build here. Remove it to also gate the build on the severity threshold.
           python3 veracode-helper/helper/cli/veracode_severity_gate.py \
             --mode pipeline --input merged.json --threshold "$THRESHOLD" \
-            --pr-comment pipeline --warn-only
+            --pr-comment pipeline --warn-only ${GATE_EXTRA[@]+"${GATE_EXTRA[@]}"}
 
   update-checks-status:
     runs-on: ${{ fromJson(inputs.default_runs_on) }}
-    needs: pipeline_scan
+    needs: [pipeline_scan, pipeline_severity_gate]
     if: always()
     steps:
      - name: Update check
@@ -276,26 +281,27 @@ jobs:
        env:
         BREAK_BUILD_ON_ERROR: ${{ inputs.break_build_on_error }}
         BREAK_BUILD_ON_POLICY: ${{ inputs.break_build_policy_findings }}
+        NEEDS_JSON: ${{ toJSON(needs) }}
+        GH_TOKEN: ${{ inputs.token }}
+        REPO_OWNER: ${{ inputs.owner }}
+        REPO_NAME: ${{ inputs.repo }}
+        CHECK_RUN_ID: ${{ inputs.check_run_id }}
+        API_URL: ${{ github.api_url }}
        run: |
-            success_count=0
+            set -euo pipefail
+            scan_result="$(printf '%s' "$NEEDS_JSON" | jq -r '.pipeline_scan.result // "failure"')"
+            gate_result="$(printf '%s' "$NEEDS_JSON" | jq -r '.pipeline_severity_gate.result // "success"')"
             conclusion="failure"
-            # Convert JSON string to a proper format for jq processing
-            echo '${{ toJSON(needs) }}' | jq -c 'to_entries[]' | while read -r job; do
-              status=$(echo "$job" | jq -r '.value.result')
-              echo "$status"
-              if [ "$status" = "success" ]; then
-                success_count=$((success_count + 1))
-                echo '{"status": "completed", "conclusion": "success"}' > payload.txt
-              elif [ "$status" = "failure" ]; then
-                if [[ "$BREAK_BUILD_ON_ERROR" = "false" && "$BREAK_BUILD_ON_POLICY" = "false" ]]; then
-                  echo '{"status": "completed", "conclusion": "success"}' > payload.txt
-                else
-                  echo '{"status": "completed", "conclusion": "failure"}' > payload.txt
-                fi
-              fi
-              curl -X PATCH \
-                -H "Authorization: Bearer ${{ inputs.token }}" \
-                -H "Accept: application/vnd.github+json" \
-                https://api.github.com/repos/${{ inputs.owner }}/${{ inputs.repo }}/check-runs/${{ inputs.check_run_id }} \
-                -d @"payload.txt"
-            done
+            if [ "$gate_result" != "success" ] && [ "$gate_result" != "skipped" ]; then
+              conclusion="failure"
+            elif [ "$scan_result" = "success" ]; then
+              conclusion="success"
+            elif [ "$scan_result" = "failure" ] && [[ "$BREAK_BUILD_ON_ERROR" = "false" && "$BREAK_BUILD_ON_POLICY" = "false" ]]; then
+              conclusion="success"
+            fi
+            jq -n --arg c "$conclusion" '{"status": "completed", "conclusion": $c}' > payload.txt
+            printf 'header = "Authorization: Bearer %s"\n' "$GH_TOKEN" | curl -fsS -X PATCH \
+              --config - \
+              -H "Accept: application/vnd.github+json" \
+              "${API_URL}/repos/${REPO_OWNER}/${REPO_NAME}/check-runs/${CHECK_RUN_ID}" \
+              -d @payload.txt
